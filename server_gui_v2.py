@@ -1,7 +1,11 @@
-"""Secure Local Video Server (SLVS) v2.1.0
+"""Secure Local Video Server (SLVS) v2.2.0
 
 本机 Tkinter 界面 + Flask 内网服务 + Cloudflare Quick Tunnel。
 分享一个本地视频，链接带随机 Token、自动过期、可随时撤销。
+
+两种模式：
+  浏览器模式 —— 会话 Cookie + Fetch Metadata + 心跳硬闸，能看不能拿。
+  VRChat 模式 —— 只给普通 HTTP 直链（支持 Range），Unity/AVPro 播放器可直接放。
 """
 
 from __future__ import annotations
@@ -32,11 +36,24 @@ from werkzeug.serving import make_server
 # ============================================================
 
 APP_NAME = "Secure Local Video Server"
-APP_VERSION = "2.1.3"
+APP_VERSION = "2.2.0"
 
 HOST = "127.0.0.1"
 # 端口 0 = 由系统分配空闲端口，避免固定 8000 被占用导致启动失败。
 PORT = 0
+
+# 两种工作模式：启动前选，运行中锁定。
+MODE_BROWSER = "browser"
+MODE_VRCHAT = "vrchat"
+MODE_LABELS = {MODE_BROWSER: "浏览器模式", MODE_VRCHAT: "VRChat 模式"}
+MODE_HINTS = {
+    MODE_BROWSER: "防下载防护全开：只能看，拿不走",
+    MODE_VRCHAT: "免 Cookie / 免心跳，给 Unity 播放器直连",
+}
+LINK_HINTS = {
+    MODE_BROWSER: "浏览器打开页面即可播放；下载器、脚本拿不到流。",
+    MODE_VRCHAT: "把这条直链粘进 VRChat 视频播放器的 URL 输入框；公开房需允许 Untrusted URLs。",
+}
 
 CHUNK_SIZE = 256 * 1024
 MAX_LOG_LINES = 400
@@ -172,6 +189,7 @@ class ShareState:
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self.active = False
+        self.mode = MODE_BROWSER
         self.file_path = ""
         self.link_token = ""
         self.created_at = 0.0
@@ -184,11 +202,12 @@ class ShareState:
 
     # ---------- 生命周期 ----------
 
-    def start(self, file_path: str, seconds: int) -> None:
+    def start(self, file_path: str, seconds: int, mode: str = MODE_BROWSER) -> None:
         with self._lock:
             self.reset()
             self.active = True
             self.revoked = False
+            self.mode = mode
             self.file_path = os.path.abspath(file_path)
             self.link_token = generate_token(40)
             self.created_at = time.time()
@@ -854,6 +873,75 @@ def stream_video(sid, ticket):
     return response
 
 
+def iter_plain(path: str, start: int, length: int):
+    """不限速、不看心跳的直发流：给 VRChat / AVPro 这类非浏览器播放器用。"""
+    remaining = length
+    with open(path, "rb") as handle:
+        handle.seek(start)
+        while remaining > 0:
+            data = handle.read(min(CHUNK_SIZE, remaining))
+            if not data:
+                break
+            remaining -= len(data)
+            yield data
+
+
+@app.route("/vrc/<token>", methods=["GET", "HEAD"])
+def vrchat_media(token):
+    """VRChat 模式专用：普通 HTTP 直链。
+
+    Unity / AVPro 播放器不发 Cookie、不执行页面 JS、也没有 Sec-Fetch-*，
+    所以这扇门只认 URL 里的 Token（会过期、可撤销），其余一律放行。
+    """
+    if STATE.mode != MODE_VRCHAT:
+        return Response("", status=404)
+    if not STATE.link_ok(token):
+        return Response("", status=410)
+
+    path = STATE.file_path
+    try:
+        size = os.path.getsize(path)
+    except OSError:
+        return Response("", status=410)
+    if size <= 0:
+        return Response("", status=410)
+
+    mime = get_mime_type(STATE.filename())
+
+    if request.method == "HEAD":
+        response = Response(b"", status=200, mimetype=mime)
+        response.headers["Content-Length"] = str(size)
+        response.headers["Accept-Ranges"] = "bytes"
+        response.headers["Content-Disposition"] = "inline"
+        return response
+
+    parsed = parse_range(request.headers.get("Range", ""), size)
+    if parsed == "invalid":
+        response = Response(b"", status=416)
+        response.headers["Content-Range"] = f"bytes */{size}"
+        return response
+
+    if parsed is None:
+        start, end, status = 0, size - 1, 200
+    else:
+        start, end = parsed
+        status = 206
+
+    length = end - start + 1
+    response = Response(
+        iter_plain(path, start, length),
+        status=status,
+        mimetype=mime,
+        direct_passthrough=True,
+    )
+    response.headers["Content-Length"] = str(length)
+    response.headers["Accept-Ranges"] = "bytes"
+    response.headers["Content-Disposition"] = "inline"
+    if status == 206:
+        response.headers["Content-Range"] = f"bytes {start}-{end}/{size}"
+    return response
+
+
 @app.errorhandler(404)
 def not_found(_):
     return EXPIRED_HTML, 404
@@ -943,10 +1031,11 @@ class VideoServerGUI:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title(f"{APP_NAME} {APP_VERSION}")
-        self.root.geometry("960x920")
-        self.root.minsize(900, 860)
+        self.root.geometry("960x960")
+        self.root.minsize(900, 900)
         self.root.configure(bg=COLOR_BG)
 
+        self.mode = MODE_BROWSER
         self.server = None
         self.server_thread = None
         self.cloudflare_process = None
@@ -960,6 +1049,7 @@ class VideoServerGUI:
 
         self._init_style()
         self.create_gui()
+        self._refresh_mode_ui()
         self.root.protocol("WM_DELETE_WINDOW", self.on_close)
         self._dark_titlebar()
 
@@ -1059,7 +1149,7 @@ class VideoServerGUI:
         left.pack(side="left")
         tk.Label(left, text="Secure Local Video Server", bg=COLOR_BG, fg=COLOR_TEXT,
                  font=(UI_FONT, 19, "bold")).pack(anchor="w")
-        tk.Label(left, text="临时视频分享 · 随机 Token · 自动过期 · 仅浏览器可看",
+        tk.Label(left, text="临时视频分享 · 随机 Token · 自动过期 · 浏览器 / VRChat 双模式",
                  bg=COLOR_BG, fg=COLOR_MUTED, font=(UI_FONT, 9)).pack(anchor="w", pady=(4, 0))
 
         pill = tk.Label(header, text=f"v{APP_VERSION}", bg="#1b2230", fg=COLOR_ACCENT,
@@ -1091,6 +1181,20 @@ class VideoServerGUI:
 
     def _build_setting_card(self, parent):
         body = self._card(parent, "②  分享设置")
+
+        mode_row = tk.Frame(body, bg=COLOR_CARD)
+        mode_row.pack(fill="x", pady=(0, 12))
+
+        tk.Label(mode_row, text="模式", bg=COLOR_CARD, fg=COLOR_MUTED,
+                 font=(UI_FONT, 9)).pack(side="left", padx=(0, 8))
+
+        self.mode_button = _button(mode_row, MODE_LABELS[MODE_BROWSER],
+                                   self.toggle_mode, width=14)
+        self.mode_button.pack(side="left")
+
+        self.mode_hint = tk.Label(mode_row, text="", bg=COLOR_CARD, fg=COLOR_MUTED,
+                                  font=(UI_FONT, 8))
+        self.mode_hint.pack(side="left", padx=(10, 0))
 
         row = tk.Frame(body, bg=COLOR_CARD)
         row.pack(fill="x")
@@ -1145,6 +1249,11 @@ class VideoServerGUI:
 
         _set_enabled(self.open_button, False)
         _set_enabled(self.preview_button, False)
+
+        self.link_hint = tk.Label(body, text="", bg=COLOR_CARD, fg=COLOR_MUTED,
+                                  font=(UI_FONT, 8), wraplength=800, justify="left",
+                                  anchor="w")
+        self.link_hint.pack(fill="x", pady=(10, 0))
 
     def _build_actions(self, parent):
         row = tk.Frame(parent, bg=COLOR_BG)
@@ -1223,6 +1332,28 @@ class VideoServerGUI:
         self.status_dot.itemconfigure(self._dot_id, fill=color)
 
     # --------------------------------------------------------
+    # 模式切换
+    # --------------------------------------------------------
+
+    def toggle_mode(self):
+        if self.running:
+            return
+        self.mode = MODE_VRCHAT if self.mode == MODE_BROWSER else MODE_BROWSER
+        self._refresh_mode_ui()
+        self.log(f"已切换到：{MODE_LABELS[self.mode]}")
+
+    def _refresh_mode_ui(self):
+        self.mode_button.configure(text=MODE_LABELS[self.mode])
+        self.mode_hint.configure(text=MODE_HINTS[self.mode])
+        self.link_hint.configure(text=LINK_HINTS[self.mode])
+
+    def _share_path(self) -> str:
+        return "/vrc/" if self.mode == MODE_VRCHAT else "/v/"
+
+    def _local_share_url(self) -> str:
+        return f"http://{HOST}:{self.port}{self._share_path()}{STATE.link_token}"
+
+    # --------------------------------------------------------
     # 日志
     # --------------------------------------------------------
 
@@ -1284,7 +1415,7 @@ class VideoServerGUI:
 
         seconds = EXPIRE_CHOICES[self.expire_var.get()]
         self.total_seconds = seconds
-        STATE.start(video, seconds)
+        STATE.start(video, seconds, self.mode)
 
         try:
             self.server = make_server(HOST, PORT, app, threaded=True)
@@ -1300,24 +1431,36 @@ class VideoServerGUI:
 
         self.running = True
         self.public_url = ""
-        self.local_url = f"http://{HOST}:{self.port}/v/{STATE.link_token}"
+        self.local_url = self._local_share_url()
         STATE.set_local_url(self.local_url)
 
         self.token_var.set(mask(STATE.link_token))
-        self.public_url_var.set("正在建立 Cloudflare 隧道…")
         _set_enabled(self.start_button, False)
         _set_enabled(self.stop_button, True)
-        _set_enabled(self.open_button, False)
+        _set_enabled(self.mode_button, False)
         _set_enabled(self.preview_button, True)
-        self._status("本地服务已启动", COLOR_ACCENT)
+
+        if self.mode == MODE_VRCHAT:
+            # VRChat 只吃直链：本机地址先就位，不等隧道。
+            self.public_url = self.local_url
+            STATE.set_public_url(self.local_url)
+            self.public_url_var.set(self.local_url)
+            _set_enabled(self.open_button, True)
+            self._status("VRChat 直链已就绪（本机）", COLOR_ACCENT)
+        else:
+            self.public_url_var.set("正在建立 Cloudflare 隧道…")
+            _set_enabled(self.open_button, False)
+            self._status("本地服务已启动", COLOR_ACCENT)
         self.progress.configure(value=100)
 
         self.log("=" * 46)
         self.log("启动分享")
+        self.log(f"模式：{MODE_LABELS[self.mode]}")
         self.log(f"文件：{os.path.basename(video)}（{format_size(STATE.file_size())}）")
         self.log(f"本地端口：{self.port}")
         self.log(f"Token：{mask(STATE.link_token)}")
         self.log(f"有效期：{self.expire_var.get()}")
+        self.log(f"本机链接：{self.local_url}")
 
         self._schedule_tick()
         self.root.after(400, self.start_cloudflare)
@@ -1331,6 +1474,10 @@ class VideoServerGUI:
             return
         if not os.path.isfile(CLOUDFLARED_PATH):
             self.log(f"找不到 cloudflared：{CLOUDFLARED_PATH}")
+            if self.mode == MODE_VRCHAT:
+                self.log("跳过公网隧道；VRChat 本机直链仍可用。")
+                self._status("VRChat 直链已就绪（仅本机）", COLOR_ACCENT)
+                return
             self._status("找不到 cloudflared.exe", COLOR_DANGER)
             messagebox.showerror("缺少 cloudflared.exe",
                                  "请把 cloudflared.exe 放到程序目录：\n\n" + BASE_DIR)
@@ -1355,6 +1502,9 @@ class VideoServerGUI:
             )
         except Exception as exc:  # noqa: BLE001
             self.log(f"Cloudflare 启动失败：{exc}")
+            if self.mode == MODE_VRCHAT:
+                self.log("VRChat 直链不受影响，可继续用本机地址。")
+                return
             messagebox.showerror("启动失败", str(exc))
             self.stop_server()
             return
@@ -1375,7 +1525,7 @@ class VideoServerGUI:
                 self.log("[cf] " + line[:300])
                 match = re.search(r"https://[a-zA-Z0-9.-]+\.trycloudflare\.com", line)
                 if match:
-                    url = match.group(0) + "/v/" + STATE.link_token
+                    url = match.group(0) + self._share_path() + STATE.link_token
                     self.root.after(0, lambda u=url: self.tunnel_ready(u))
         except Exception as exc:  # noqa: BLE001
             self.log(f"读取 Cloudflare 输出失败：{exc}")
@@ -1385,12 +1535,20 @@ class VideoServerGUI:
 
     def _tunnel_timeout(self):
         if self.running and not self.public_url:
+            if self.mode == MODE_VRCHAT:
+                self.log("公网隧道 45 秒未就绪；VRChat 本机直链仍可用，分享继续。")
+                self._status("VRChat 直链已就绪（仅本机）", COLOR_ACCENT)
+                return
             self.log("建立隧道超时（45 秒），请检查网络。")
             messagebox.showerror("隧道超时", "无法建立 Cloudflare 隧道，请检查网络后重试。")
             self.stop_server()
 
     def _tunnel_died(self):
         if not self.running or self.public_url:
+            return
+        if self.mode == MODE_VRCHAT:
+            self.log("Cloudflare 进程已退出；VRChat 本机直链仍可用。")
+            self._status("VRChat 直链已就绪（仅本机）", COLOR_ACCENT)
             return
         self.log("Cloudflare 进程已退出。")
         self.stop_server()
@@ -1400,10 +1558,15 @@ class VideoServerGUI:
             return
         self.public_url = url
         STATE.set_public_url(url)
-        self.public_url_var.set(url)
-        self._status("公网链接已就绪", "#3ddc97")
         _set_enabled(self.open_button, True)
-        self.log(f"公网 URL：{url}")
+        if self.mode == MODE_VRCHAT:
+            # 输入框里保留本机直链（自己那台机器用），公网直链记到日志。
+            self.log(f"公网直链：{url}")
+            self._status("VRChat 直链已就绪（本机 / 公网）", "#3ddc97")
+        else:
+            self.public_url_var.set(url)
+            self._status("公网链接已就绪", "#3ddc97")
+            self.log(f"公网 URL：{url}")
         if self.autocopy_var.get():
             self._copy_to_clipboard(url)
             self.log("链接已复制到剪贴板。")
@@ -1444,11 +1607,12 @@ class VideoServerGUI:
         self.root.update_idletasks()
 
     def copy_url(self):
-        if not self.public_url:
-            messagebox.showwarning("提示", "还没有生成公网链接。")
+        text = self.public_url_var.get().strip()
+        if not text.startswith("http"):
+            messagebox.showwarning("提示", "还没有生成链接。")
             return
-        self._copy_to_clipboard(self.public_url)
-        self.log("公网链接已复制。")
+        self._copy_to_clipboard(text)
+        self.log("链接已复制。")
 
     def open_url(self):
         if not self.public_url:
@@ -1514,6 +1678,7 @@ class VideoServerGUI:
         self.progress.configure(value=0)
         _set_enabled(self.start_button, True)
         _set_enabled(self.stop_button, False)
+        _set_enabled(self.mode_button, True)
         _set_enabled(self.open_button, False)
         _set_enabled(self.preview_button, False)
         self.log("分享已撤销，隧道已关闭。" if not auto else "分享到期，隧道已关闭。")

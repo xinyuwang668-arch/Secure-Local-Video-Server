@@ -230,6 +230,84 @@ class SessionLimitTest(unittest.TestCase):
         self.assertLessEqual(len(slvs.STATE.sessions), slvs.MAX_SESSIONS)
 
 
+class VRChatModeTest(unittest.TestCase):
+    """VRChat 模式：只认 URL 里的 Token，不看 Cookie / JS 心跳 / Sec-Fetch。"""
+
+    UNITY_UA = "UnityPlayer/2022.3.22f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.video = os.path.join(self.tmp.name, "v.mp4")
+        make_video(self.video)
+        slvs.STATE.start(self.video, 600, slvs.MODE_VRCHAT)
+        self.client = slvs.app.test_client()
+
+    def tearDown(self):
+        slvs.STATE.reset()
+        self.tmp.cleanup()
+
+    def url(self):
+        return f"/vrc/{slvs.STATE.link_token}"
+
+    def test_direct_link_needs_no_browser_headers(self):
+        resp = self.client.get(self.url(), headers={"User-Agent": self.UNITY_UA})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.headers["Content-Length"], str(os.path.getsize(self.video)))
+        self.assertEqual(resp.headers["Accept-Ranges"], "bytes")
+        data = resp.get_data()
+        resp.close()
+        self.assertEqual(len(data), os.path.getsize(self.video))
+
+    def test_range(self):
+        resp = self.client.get(self.url(), headers={"User-Agent": self.UNITY_UA,
+                                                    "Range": "bytes=100-199"})
+        self.assertEqual(resp.status_code, 206)
+        self.assertEqual(resp.headers["Content-Range"],
+                         f"bytes 100-199/{os.path.getsize(self.video)}")
+        data = resp.get_data()
+        resp.close()
+        self.assertEqual(len(data), 100)
+
+    def test_suffix_range(self):
+        size = os.path.getsize(self.video)
+        resp = self.client.get(self.url(), headers={"User-Agent": self.UNITY_UA,
+                                                    "Range": "bytes=-50"})
+        self.assertEqual(resp.status_code, 206)
+        self.assertEqual(resp.headers["Content-Range"], f"bytes {size - 50}-{size - 1}/{size}")
+
+    def test_bad_range(self):
+        resp = self.client.get(self.url(), headers={"User-Agent": self.UNITY_UA,
+                                                    "Range": "bytes=999999999-"})
+        self.assertEqual(resp.status_code, 416)
+        self.assertEqual(resp.headers["Content-Range"], f"bytes */{os.path.getsize(self.video)}")
+
+    def test_head(self):
+        resp = self.client.open(self.url(), method="HEAD",
+                                headers={"User-Agent": self.UNITY_UA})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.headers["Content-Length"], str(os.path.getsize(self.video)))
+
+    def test_wrong_token(self):
+        resp = self.client.get("/vrc/nope", headers={"User-Agent": self.UNITY_UA})
+        self.assertEqual(resp.status_code, 410)
+
+    def test_revoked(self):
+        url = self.url()
+        slvs.STATE.reset()
+        resp = self.client.get(url, headers={"User-Agent": self.UNITY_UA})
+        self.assertEqual(resp.status_code, 410)
+
+    def test_expired(self):
+        slvs.STATE.expires_at = time.time() - 1
+        resp = self.client.get(self.url(), headers={"User-Agent": self.UNITY_UA})
+        self.assertEqual(resp.status_code, 410)
+
+    def test_disabled_in_browser_mode(self):
+        slvs.STATE.start(self.video, 600, slvs.MODE_BROWSER)
+        resp = self.client.get(self.url(), headers={"User-Agent": self.UNITY_UA})
+        self.assertEqual(resp.status_code, 404)
+
+
 class RangeParserTest(unittest.TestCase):
 
     def test_parse(self):
