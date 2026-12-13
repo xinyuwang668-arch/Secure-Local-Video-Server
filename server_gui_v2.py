@@ -1699,11 +1699,25 @@ class VideoServerGUI:
 # 主程序
 # ============================================================
 
+def app_icon_path():
+    """打包后 sys._MEIPASS 是 _internal，图标其实在 exe 旁边，两个位置都要找。"""
+    candidates = []
+    if getattr(sys, "frozen", False):
+        candidates.append(os.path.dirname(os.path.abspath(sys.executable)))
+    candidates.append(BASE_DIR)
+    candidates.append(os.path.dirname(os.path.abspath(__file__)))
+    for folder in candidates:
+        path = os.path.join(folder, "SecureLocalVideoServer.ico")
+        if os.path.isfile(path):
+            return path
+    return None
+
+
 def main():
     root = tk.Tk()
     try:
-        ico = os.path.join(BASE_DIR, "SecureLocalVideoServer.ico")
-        if os.path.isfile(ico):
+        ico = app_icon_path()
+        if ico:
             root.iconbitmap(ico)
     except Exception:
         pass
